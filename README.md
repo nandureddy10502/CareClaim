@@ -1,0 +1,177 @@
+# CareClaim AI — Autonomous Hospital Discharge Claims Adjudication
+
+> **Eliminating the 6-to-8 hour discharge bottleneck.**  
+> CareClaim AI ingests itemized hospital bills, cross-references the patient's insurance policy, uses Google Gemini as an autonomous adjudicator to detect exclusions and billing anomalies, and streams its reasoning live to an on-screen log.
+
+---
+
+## 🎯 The Problem & How CareClaim AI Fixes It
+
+### The Problem
+- **6-to-8 hour discharge delays:** Hospital billing staff and TPAs/insurers manually cross-check dozens of itemized charges against policy exclusions, copays, and coverage caps before a patient can be discharged.
+- **Hidden billing errors & confusion:** Itemized bills often include duplicate entries, unbundled package items, unrelated tests, or charges well above standard rates, while patients have no transparent way to tell a policy exclusion apart from a billing error.
+- **No structured dispute resolution:** Contesting questionable charges typically happens offline over phone calls and PDFs, with no clear audit trail or separation between insurer payouts and hospital fee waivers.
+
+### How CareClaim AI Fixes It
+1. **Multimodal Bill Scanning:** Upload a PDF or photo of a hospital bill and Gemini extracts itemized charges, INR totals, patient ID, and ICD-10 diagnosis codes.
+2. **Pre-Filing Estimator:** Preview expected policy payouts deterministically from policy terms before filing—with zero AI calls.
+3. **Live Streaming Adjudication:** Gemini audits each bill line against `covered_treatments`, `excluded_treatments`, diagnosis, and `reference_prices`, streaming its step-by-step reasoning live over Server-Sent Events while completing reliably server-side.
+4. **Hybrid AI + Deterministic Verifier:** Gemini only classifies each line (`OK`, `NOT_COVERED`, `DUPLICATE`, `OVERPRICED`, `UNBUNDLED`, or `UNRELATED`). The backend recomputes every payout in code (`Total Billed − Exclusions − Copay`, capped at `max_coverage_limit`) and enforces hard rules against exact duplicates, named exclusions (mitigating prompt injection in bill text), and policyholder mismatches.
+5. **Two-Sided Patient Transparency & Dispute Desk:** Patients get plain-language summaries in 7 languages, rate-benchmark comparisons, QR-verified discharge slips, and a built-in dispute workflow where hospital fee waivers reduce `patient_payable` without altering the insurer payout.
+
+### Why It Is Better Than Manual Review & Other Methods
+
+| Dimension | Manual TPA / Billing Review | Generic AI Wrappers | CareClaim AI |
+| :--- | :--- | :--- | :--- |
+| **Turnaround** | Hours of manual line-by-line checks | Fast, but opaque single answer | **Seconds** with live streamed line-by-line reasoning and crash-safe DB locks |
+| **Math & rule safety** | Prone to human oversight at volume | LLMs hallucinate arithmetic and can be prompt-injected | **AI classifies, code verifies**: exact payout math and hard rules enforced deterministically |
+| **Error clarity** | Lumps exclusions and errors together | Generic approval/rejection text | **6 explicit flags** separating `NOT_COVERED` from `DUPLICATE`, `OVERPRICED`, `UNBUNDLED`, and `UNRELATED` |
+| **Patient workflow** | Medical jargon, offline phone disputes | Hospital-only or read-only | **Dual Hospital + Patient portals**, 7-language plain summaries, QR clearance verification, and line-level disputes |
+| **Data security** | Spreadsheets and PDFs shared over email | Often exposes policy rules or keys | **Zero secrets in frontend**, JWT-verified routes, locked-down RLS, and strict role-scoped access |
+
+---
+
+## 🌟 Key Features
+
+- **Two Account Types**: Hospital billing staff file claims and run the agent; patients see the claims filed for them, check a bill themselves, and dispute charges that look wrong.
+- **Per-Line Bill Flags**: Every bill line is flagged `OK`, `NOT_COVERED`, `DUPLICATE`, `OVERPRICED`, `UNBUNDLED` or `UNRELATED`, so a charge the policy simply does not cover is never confused with a charge that looks wrong.
+- **Patient Disputes**: A patient can question a suspicious line on a hospital-filed claim; the hospital answers from its Disputes queue, and both see the thread on the claim. When the hospital agrees, that charge is withdrawn and comes off what the patient owes. The insurer's payout is unchanged, since a flagged charge was never part of it.
+- **Autonomous Agentic Adjudication**: Google GenAI (`@google/genai`) with a structured JSON schema (`chain_of_thought`, `line_items`, `final_status`, `approved_amount`).
+- **Live Reasoning Log**: The run is streamed over Server-Sent Events and printed line by line. A run that loses its stream (a reload, a dropped connection) still finishes on the server, and the page picks the verdict up by itself.
+- **Deterministic Verification**: The model only decides the flag on each line. The payout is recomputed in code (`Total Billed − Exclusions − Copay = Approved Payout`, capped at the policy limit), and three rules are enforced whatever the model says: exact duplicates, lines whose name opens with an excluded treatment, and a patient who is not the policy holder.
+- **One Verdict Per Claim**: A claim is adjudicated once. A second run is refused while one is in flight and after a verdict is saved. The run is marked in the database (`PENDING` to `PROCESSING`), so the lock holds across server restarts and multiple instances; if the server stops mid-run, the claim is offered for a new run after three minutes instead of staying stuck.
+- **Bill Scanning**: Upload a PDF or photo of a bill and Gemini extracts the line items, total and diagnosis code. The scanned file is kept with the claim as its original bill.
+- **Discharge Slip**: A printable discharge clearance and explanation-of-benefits slip for every adjudicated claim. A hospital-filed claim's slip carries a QR code that opens a public page confirming the slip's amounts.
+- **Rate Inspector**: Any bill line can be opened next to its entry on the reference price list, with how many times the reference it was charged.
+- **Estimate Before Filing**: The claim form can work out what the policy would pay for a planned bill from the policy's terms alone, with no AI run and nothing saved.
+- **In Simple Words**: Every verdict has a plain-language summary in English, Hindi, Kannada, Tamil, Telugu, Marathi or Bengali, built from the flags and amounts.
+- **Search, Export and Analytics**: The claims list can be searched, filtered, sorted and exported as CSV; an analytics page totals outcomes, flagged amounts and the most-flagged items.
+- **Light and Dark Themes**: A toggle in the navigation bar. The choice is remembered, and the first visit follows the system setting.
+- **Mock Insurance Policies**: Twelve seeded Indian health policies (general, cardiac, oncology, orthopaedic, maternity, critical care, trauma, PM-JAY and more) for testing exclusions, copays, coverage caps and mismatched patient IDs.
+
+---
+
+## 🏗️ System Architecture
+
+![CareClaim AI system architecture: the React app signs in with Supabase Auth and calls the Express API, which queries Postgres with the service role, gets a flag for each bill line from Google Gemini, and recomputes the payout in code](docs/architecture.svg)
+
+Source: [`docs/architecture.html`](docs/architecture.html).
+
+```
+/careClaim
+  ├── backend/                    # Express API (Node 20+)
+  │    ├── controllers/           # Claims and adjudication, disputes, account setup
+  │    ├── middleware/            # Supabase JWT verification, role loading, error handling
+  │    ├── routes/                # /api/me, claims, disputes, policies, stats, analytics, estimate, verify
+  │    ├── services/              # Payout math and enforced rules, Gemini calls, Supabase client
+  │    ├── validation/            # Zod schemas for every request body
+  │    ├── test/                  # node:test unit tests
+  │    └── index.js               # Server entry point
+  ├── frontend/                   # React 19 + TypeScript + Vite + Tailwind CSS v4
+  │    └── src/
+  │         ├── components/       # Shared UI: reasoning log, payout waterfall, discharge slip, dispute cards
+  │         ├── lib/              # API client, claim helpers, translations, formatting, theme
+  │         ├── pages/            # Login, account setup, dashboard, new claim, claim view, disputes, analytics, verify
+  │         └── index.css         # Design tokens ("Pine & Bone" theme)
+  ├── docs/                       # Architecture diagram
+  ├── supabase/schema.sql         # Tables, access lockdown and seed data
+  ├── render.yaml                 # Backend deployment (Render)
+  └── .github/workflows/ci.yml    # Lint, typecheck, tests and build on every push
+```
+
+---
+
+## 🚀 Getting Started
+
+### 1. Database Setup (Supabase)
+
+1. Open your [Supabase Dashboard](https://supabase.com/dashboard) and go to the **SQL Editor**.
+2. Run the contents of [`supabase/schema.sql`](supabase/schema.sql).
+   - Creates the `policies`, `profiles`, `claims`, `disputes` and `reference_prices` tables.
+   - Safe to re-run: it upgrades an existing database in place.
+   - Locks the tables to the backend's service role; signed-in users have no direct table access.
+   - Seeds twelve mock policies (`STAR-402-GOLD` for `PAT-1001`, `HDFC-118-SILVER` for `PAT-1002`, … `AYUSHMAN-101-PMJAY` for `PAT-1012`) and a mock reference price list.
+3. Optional, for password resets: add `http://localhost:5173/reset-password` and your deployed `…/reset-password` URL under **Authentication → URL Configuration → Redirect URLs**. Without it Supabase sends the emailed link to the Site URL instead, and the app takes the user on to the new-password form from there.
+
+### 2. Configure Environment Variables
+
+**Backend (`backend/.env`)**:
+```env
+PORT=5000
+SUPABASE_URL=https://your-project.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=your_service_role_key
+GEMINI_API_KEY=your_gemini_api_key
+CORS_ORIGIN=http://localhost:5173
+# Optional: the code an account must enter to be set up as a hospital.
+# Defaults to CARECLAIM-HOSPITAL-2026; set your own before deploying.
+# HOSPITAL_ACCESS_CODE=
+# Optional: Gemini model (default gemini-3.5-flash)
+# GEMINI_MODEL=
+```
+
+`SUPABASE_URL` is the project's API URL (`https://<ref>.supabase.co`), not the dashboard address. If it is missing or unusable, the backend falls back to the project the service key belongs to and says so at startup.
+
+**Frontend (`frontend/.env`)**:
+```env
+VITE_SUPABASE_URL=https://your-project.supabase.co
+VITE_SUPABASE_ANON_KEY=your_anon_key
+VITE_API_BASE_URL=http://localhost:5000
+```
+
+### 3. Run
+
+```bash
+cd backend && npm install && npm run dev     # http://localhost:5000
+cd frontend && npm install && npm run dev    # http://localhost:5173
+```
+
+### 4. Checks
+
+```bash
+cd backend && npm test                                           # payout math and enforced rules
+cd frontend && npm run lint && npm run typecheck && npm test     # oxlint, tsc, vitest
+```
+
+---
+
+## 🧪 Demo Scenarios
+
+Register an account and set it up as a hospital (the setup page asks for the access code; the default is `CARECLAIM-HOSPITAL-2026`), open **New claim**, and pick one from **Load a sample scenario…**:
+
+1. **Clean approval (pneumonia)** (`HDFC-118-SILVER`, `PAT-1002`): a pneumonia admission with in-policy treatments. Outcome: `APPROVED`, 15% copay applied.
+2. **Partial: cosmetic exclusion** (`STAR-402-GOLD`, `PAT-1001`): an appendectomy with a cosmetic scar revision. Outcome: `PARTIAL`, the cosmetic line is not covered, 10% copay on the rest.
+3. **Fraud: duplicate and overcharge** (`STAR-402-GOLD`, `PAT-1001`): anesthesia billed twice and an overpriced X-ray. Outcome: `PARTIAL`, with the repeat flagged `DUPLICATE` and the X-ray `OVERPRICED`.
+4. **Cardiac angioplasty (0% copay)** (`CARE-777-PLATINUM`, `PAT-1003`): angioplasty, drug-eluting stent, cath lab. Outcome: `APPROVED`, 0% copay on comprehensive platinum coverage.
+5. **Maternity C-section (luxury exclusion)** (`SBI-205-MATERNITY`, `PAT-1007`): LSCS cesarean and nursery care with an excluded luxury hamper. Outcome: `PARTIAL`, hamper deducted.
+6. **Oncology chemotherapy (5% copay)** (`MAX-990-ONCOLOGY`, `PAT-1005`): chemotherapy infusion and PET-CT with an excluded alternative herbal item. Outcome: `PARTIAL`, 5% copay.
+7. **Orthopedic knee replacement (overcharge)** (`TATA-330-ORTHO`, `PAT-1006`): knee replacement and prosthesis with an overpriced digital X-ray and excluded massager device. Outcome: `PARTIAL`.
+
+To see the patient side, register a second account as a patient with `STAR-402-GOLD` / `PAT-1001`. The claims filed for that patient appear under **My bills**, and the flagged lines can be disputed. To see a mismatch, file a claim against a policy with a patient ID that is not its holder: every line is denied.
+
+---
+
+## 📡 API Notes
+
+- `POST /api/claims/:id/process` runs the agent. With `Accept: text/event-stream` it streams `stage_start`, `log`, then `result` (or `error`); otherwise it answers with JSON.
+- `GET /api/claims/:id` includes `adjudicating: true` while a run for that claim is in flight.
+- `GET /api/policies` returns a patient's own policy. A hospital must pass `?policy_number=` and gets that one policy, without the holder's patient ID.
+- `POST /api/estimate` answers with the payout math for a planned bill against a policy; `GET /api/analytics` and `GET /api/reference-prices` are read-only views.
+- `POST /api/claims/:id/document` attaches the scanned bill (once; it cannot be replaced) and `GET` answers with a link to it that works for an hour. The files live in a private Supabase Storage bucket, `claim-documents`, which the backend creates on first use.
+- `GET /api/verify/:id` needs no sign-in. It confirms the status and amounts of an adjudicated, hospital-filed claim and nothing else.
+- Each adjudication and each bill scan is one Gemini request. The model is `gemini-3.5-flash` unless `GEMINI_MODEL` names another. The free tier allows only a small number of requests per model per day; when it is spent, the caller is told the quota is used up. `AI_DAILY_LIMIT_PER_USER` optionally caps requests per account per day.
+
+---
+
+## 🔒 Security Principles
+
+- **Zero Secrets in Frontend**: `GEMINI_API_KEY` and `SUPABASE_SERVICE_ROLE_KEY` live only in the backend's environment.
+- **JWT Verification**: Every API request carries the Supabase token in the `Authorization` header. The user ID comes from the verified token, never from the request body, and the role from the `profiles` table.
+- **Backend-Only Data Access**: RLS is enabled with no policies and all grants to `authenticated` are revoked, so a signed-in user cannot read or edit tables directly. Every query runs in the backend, scoped by role: a hospital account sees the claims it filed; a patient sees claims filed for their patient ID and the bills they checked themselves.
+- **No Policy Directory**: A hospital account looks a policy up by its number and is never shown the holder's patient ID, and a patient is never shown the terms of a policy that is not theirs, including in the agent's reasoning.
+- **Patient Account Takeover Protection**: A patient account is tied to a policy and verified against the registered policyholder email address on file (`holder_email`). On first registration, the policy binds to the verified user email, locking out impostors.
+- **Shared Hospital Queues**: Hospital staff accounts belong to an organization (`hospital_org`). Colleagues within the same network or hospital share the intake claims queue and dispute review. Hospital account registration is guarded by `HOSPITAL_ACCESS_CODE`, which has a published default; set your own before deploying.
+- **Flags Are Not Accusations**: A flag marks a charge as worth reviewing. The "overpriced" flag compares against the mock values in `reference_prices`, which are not an official rate card.
+
+---
+
+<sub>Built with Google Gemini & TypeScript.</sub>
